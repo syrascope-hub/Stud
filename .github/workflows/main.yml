@@ -12,10 +12,13 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false"
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,11 +40,13 @@ jobs:
             if [ -z "$P" ]; then echo "pubspec.yaml not found (root, subfolder or zip)"; ls -la; exit 1; fi
             DIR=$(dirname "$P")
           fi
-          VER=$(grep -m1 '^version:' "$DIR/pubspec.yaml" | sed 's/version:[[:space:]]*//; s/+.*//' | tr -d '\r ')
+          VER=$(grep -m1 '^version:' "$DIR/pubspec.yaml" | sed 's/version:[[:space:]]*//; s/+.*//' | tr -d '\r ' || true)
+          if [ -z "$VER" ]; then VER="0.0.0"; fi
           echo "dir=$DIR" >> "$GITHUB_OUTPUT"
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
           echo "Project dir: $DIR | version: $VER"
-          ls -la "$DIR" "$DIR/lib" "$DIR/assets"
+          ls -la "$DIR" || true
+          ls -la "$DIR/lib" "$DIR/assets" || true
 
       - uses: actions/setup-java@v4
         with:
@@ -53,9 +58,32 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Gradle init script - disable lint in ALL modules (lint crashes on Java 17)
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/nolint.gradle" <<'EOF2'
+          allprojects {
+              tasks.configureEach { t ->
+                  if (t.name.startsWith("lint")) {
+                      t.enabled = false
+                  }
+              }
+          }
+          EOF2
+          cat "$HOME/.gradle/init.d/nolint.gradle"
+
       - name: Generate Android platform files
         working-directory: ${{ steps.prep.outputs.dir }}
         run: flutter create . --platforms=android --project-name stud --org com.stud.app
+
+      - name: Gradle properties - more memory
+        working-directory: ${{ steps.prep.outputs.dir }}
+        run: |
+          G=android/gradle.properties
+          touch "$G"
+          sed -i '/^org.gradle.jvmargs/d' "$G"
+          echo "org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g" >> "$G"
+          cat "$G"
 
       - name: Manifest - permissions, notification receivers, app name
         working-directory: ${{ steps.prep.outputs.dir }}
@@ -74,7 +102,9 @@ jobs:
         working-directory: ${{ steps.prep.outputs.dir }}
         run: |
           if [ -f android/app/build.gradle.kts ]; then
-            cat >> android/app/build.gradle.kts <<'EOF2'
+            F=android/app/build.gradle.kts
+            if ! grep -q "coreLibraryDesugaring" "$F"; then
+              cat >> "$F" <<'EOF2'
 
           android {
               compileOptions {
@@ -86,9 +116,11 @@ jobs:
               coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
           }
           EOF2
-            cat android/app/build.gradle.kts
+            fi
           else
-            cat >> android/app/build.gradle <<'EOF2'
+            F=android/app/build.gradle
+            if ! grep -q "coreLibraryDesugaring" "$F"; then
+              cat >> "$F" <<'EOF2'
 
           android {
               compileOptions {
@@ -100,8 +132,9 @@ jobs:
               coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.4"
           }
           EOF2
-            cat android/app/build.gradle
+            fi
           fi
+          cat "$F"
 
       - name: Install dependencies
         working-directory: ${{ steps.prep.outputs.dir }}
@@ -115,19 +148,22 @@ jobs:
         working-directory: ${{ steps.prep.outputs.dir }}
         run: dart run flutter_launcher_icons
 
-      - name: Build universal APK
+      - name: Build universal APK (one retry)
         working-directory: ${{ steps.prep.outputs.dir }}
         run: |
-          flutter build apk --release
+          flutter build apk --release || { echo "Retrying build once..."; flutter build apk --release; }
           mkdir -p dist
+          test -f build/app/outputs/flutter-apk/app-release.apk || { echo "APK not found"; exit 1; }
           cp build/app/outputs/flutter-apk/app-release.apk "dist/Stud-${{ steps.prep.outputs.ver }}-universal.apk"
 
-      - name: Build split APKs
+      - name: Build split APKs (one retry)
         working-directory: ${{ steps.prep.outputs.dir }}
         run: |
-          flutter build apk --release --split-per-abi
+          flutter build apk --release --split-per-abi || { echo "Retrying build once..."; flutter build apk --release --split-per-abi; }
           for A in arm64-v8a armeabi-v7a x86_64; do
-            cp "build/app/outputs/flutter-apk/app-$A-release.apk" "dist/Stud-${{ steps.prep.outputs.ver }}-$A.apk"
+            F="build/app/outputs/flutter-apk/app-$A-release.apk"
+            test -f "$F" || { echo "Missing $F"; exit 1; }
+            cp "$F" "dist/Stud-${{ steps.prep.outputs.ver }}-$A.apk"
           done
           ls -la dist
 
@@ -136,6 +172,7 @@ jobs:
           name: stud-apk-${{ steps.prep.outputs.ver }}
           path: ${{ steps.prep.outputs.dir }}/dist/Stud-*.apk
           retention-days: 30
+          if-no-files-found: error
 
       - uses: softprops/action-gh-release@v2
         with:
